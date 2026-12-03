@@ -170,6 +170,9 @@ class Store:
     def seat_receipts(self, seat_id: str) -> Path:
         return self.seat_dir(seat_id) / "receipts"
 
+    def seat_readbacks(self, seat_id: str) -> Path:
+        return self.seat_dir(seat_id) / "readbacks"
+
     def seat_state(self, seat_id: str) -> Path:
         return self.seat_dir(seat_id) / "state"
 
@@ -192,11 +195,12 @@ class Store:
             self.turntable_sent,
         ]:
             p.mkdir(parents=True, exist_ok=True)
-        for seat in ("new-1", "old-1", "old-2"):
+        for seat in ("new-1", "old-1", "old-2", "old-3"):
             for p in (
                 self.seat_inbox(seat),
                 self.seat_screens(seat),
                 self.seat_receipts(seat),
+                self.seat_readbacks(seat),
                 self.seat_state(seat),
             ):
                 p.mkdir(parents=True, exist_ok=True)

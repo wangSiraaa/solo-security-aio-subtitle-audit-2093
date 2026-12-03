@@ -47,7 +47,18 @@ def init_store(root: str, force: bool = False) -> Store:
     store.ensure_dirs()
 
     ring_keys: Dict[str, str] = {}
-    for name in ("access", "supervisor", "turntable", "director", "new-1", "old-1", "old-2"):
+    for name in (
+        "access",
+        "supervisor",
+        "turntable",
+        "director",
+        "ops-desk",
+        "trial-officer",
+        "new-1",
+        "old-1",
+        "old-2",
+        "old-3",
+    ):
         _, pub = store.save_key(name)
         ring_keys[name] = pub
     store.write_json(
@@ -64,12 +75,19 @@ def init_store(root: str, force: bool = False) -> Store:
     create_capability(store, "new-1", "new", SCENE)
     create_capability(store, "old-1", "old", SCENE)
     create_capability(store, "old-2", "old", SCENE)
+    create_capability(store, "old-3", "old", SCENE, replacement_font=True)
 
     issue_consent(
         store,
         profile=DIRECT_PROFILE,
         seat_ids=["new-1", "old-1"],
         consent_id=f"CONS-{SCENE}-DIRECT-OLD1",
+    )
+    issue_consent(
+        store,
+        profile=DIRECT_PROFILE,
+        seat_ids=["new-1", "old-3"],
+        consent_id=f"CONS-{SCENE}-DIRECT-OLD3",
     )
     issue_consent(
         store,
@@ -95,7 +113,9 @@ def _write_dialect_table(store: Store) -> None:
         pass
 
 
-def create_capability(store: Store, seat_id: str, kind: str, scene_id: str) -> Dict[str, Any]:
+def create_capability(
+    store: Store, seat_id: str, kind: str, scene_id: str, replacement_font: bool = False
+) -> Dict[str, Any]:
     if kind not in ("new", "old"):
         raise SimError("终端类型只能是 new 或 old")
     doc: Dict[str, Any] = {
@@ -132,6 +152,18 @@ def create_capability(store: Store, seat_id: str, kind: str, scene_id: str) -> D
                 "dialect_table_custody": TURNTABLE,
             }
         )
+        if replacement_font:
+            # The planned replacement is still an old-kind public subtitle
+            # endpoint: it does not get duty notes or version reporting.  The
+            # larger readable fonts are a display capability only.
+            doc["display"] = {
+                "readable_new_font": True,
+                "font_sizes_px": [18, 24, 32],
+                "minimum_legible_font_px": 24,
+                "narrow_width_wrap": True,
+                "must_preserve_contract_tail": True,
+            }
+            doc["replacement_candidate"] = True
     signed = sign_doc(doc, store.key(seat_id)["secret_hex"])
     store.write_json(store.capability_path(seat_id), signed)
     return signed
@@ -397,6 +429,7 @@ def send_message(
     kind: Optional[str] = None,
     author: str = DIRECTOR,
     body_source: Optional[str] = None,
+    trial_seats: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     session = store.active_session(require_current_caps=True)
     profile = session["profile"]
@@ -406,6 +439,17 @@ def send_message(
         raise SimError(f"{message_id} 已存在；不能覆盖同版消息")
     if kind is None:
         kind = "director-revision" if version > 1 else "ordinary-subtitle"
+
+    roster_ids = {member["seat_id"] for member in session["roster"]}
+    trial_seat_ids = [s.strip() for s in (trial_seats or []) if s.strip()]
+    for seat_id in trial_seat_ids:
+        if seat_id in roster_ids:
+            raise SimError(f"{seat_id} 已是当前会话名册端点；请走正常送稿/回单，不能标成试播旁路")
+        trial_cap = store.load_capability(seat_id)
+        if trial_cap.get("scene_id") != session["scene_id"]:
+            raise SimError(f"试播席 {seat_id} 不属于本场次 {session['scene_id']}")
+        if profile != DIRECT_PROFILE:
+            raise SimError("旁屏兼容试播目前只支持 direct-common-text/v1 的公开正文旁路")
 
     body_path = store.audience_dir / f"{message_id}.audience.txt"
     note_path = store.duty_dir / f"{message_id}.duty-note.txt"
@@ -442,6 +486,7 @@ def send_message(
         "note_sha256": sha256_hex(note) if note else None,
         "new_seat": new_seat,
         "old_seat": old_seat,
+        "trial_seats": trial_seat_ids,
         "created_at": now_iso(),
     }
 
@@ -453,12 +498,31 @@ def send_message(
         # given a job and never receives plaintext in this branch.
         common_text = serialize_message(headers, body, None)
         store.write_text(store.seat_inbox(old_seat) / f"{message_id}.msg", common_text)
+
+        # Optional compatibility trial bypass: the same original SIMSG public
+        # body is delivered to a candidate replacement screen while the active
+        # production roster keeps serving.  These endpoints are not added to
+        # the session roster and cannot be merged into a same-text proof.
+        trial_routing: List[Dict[str, Any]] = []
+        for seat_id in trial_seat_ids:
+            store.write_text(store.seat_inbox(seat_id) / f"{message_id}.msg", common_text)
+            trial_routing.append(
+                {
+                    "seat_id": seat_id,
+                    "delivery": "original-access-simsgs-public-body",
+                    "audience_visible": False,
+                    "in_active_session_roster": False,
+                    "purpose": "compatibility-trial-readback",
+                }
+            )
+
         meta["routing"] = {
             "mode": "direct-common-text",
             "turntable_invoked": False,
             "turntable_body_access": False,
             "new_received": ["body", "note"],
             "old_received": ["body"],
+            "trial_recipients": trial_routing,
         }
         append_audit(
             store,
@@ -469,7 +533,11 @@ def send_message(
             body_sha256=meta["body_sha256"],
             turntable_invoked=False,
             turntable_saw_body=False,
-            explanation="两端直接收取共同正文；未创建转台任务",
+            trial_seats=trial_seat_ids,
+            explanation=(
+                "两端直接收取共同正文；未创建转台任务"
+                + ("；同一公开正文另送试播替机，但不改变生产会话名册" if trial_seat_ids else "")
+            ),
         )
     elif profile == RELAY_PROFILE:
         sections = split_note_sections(note or "")

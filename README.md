@@ -32,6 +32,9 @@
 - `bin/relay-turntable`（或 `bin/转台`）：受托转台；只有它读取
   `private/turntable/dialect-A-17.tsv`，把 `{DY-01}` 等受托代码转成可显示汉字，
   并签发只能由转台作出的逐段转换证明。
+- `bin/ops-desk`：运营接管席台账；登记已售时段、调机许可/撤权、试播屏和预览日历、
+  试播结论、启用/延后安排及可查报告。
+- `demo-takeover.sh`：两种字号替机试播、预览冲突、真实换机重协商和激活的完整演练。
 - `bin/联播接入程序`、`bin/新席收看器`、`bin/旧席收看器` 是对应英文脚本的中文别名。
 - `subtitle_sim/`：上述程序的 Python 实现。
 - `director_inputs/revision-SUB-002-v2.txt`：导播亲自写的改词。
@@ -106,6 +109,64 @@ $ROOT/seats/old-1/screens/MSG-SUB-002-v2.screen.txt
 $ROOT/seats/new-1/receipts/MSG-SUB-002-v2.receipt.json
 $ROOT/seats/old-1/receipts/MSG-SUB-002-v2.receipt.json
 ```
+
+## 替机接管：试播证据、运营许可和可查安排
+
+`old-3` 是馆里准备替换 `old-1` 的旧席型替机：它仍只解释观众公开正文和“已收”，
+不读取值班备注；能力声明额外给出 `18/24/32px` 可读新字号与窄屏折行保持能力。
+“能亮屏”或 `login` 成功只证明钥匙/能力文件可用，不能证明它能履行当前已售课堂。
+
+推荐并由 `demo-takeover.sh` 演示的是**旁屏预占方案**：旧席继续在生产会话服务时，
+运营台预占一块观众看不到的 `SCREEN-AUX-01`，把同一类课堂的合成公开正文经原
+联播接入程序用 `send --trial-seat old-3` 额外送达替机。该旁路消息不加入生产会话
+名册，也不能并入原 `same-text` 证明；替机证据由运营台账单独核验。
+
+```bash
+./demo-takeover.sh
+# 保留短读回/撤权两个失败分支的持久证据根：
+./demo-takeover-mutations.sh
+# 或只跑接管相关测试：
+python3 -m unittest tests.test_takeover -v
+```
+
+脚本会真实执行：
+
+1. `register-course` 登记同一堂已售课程、观众已领字幕服务、合约句尾提醒和
+   `old-1` 备用席交还承诺；
+2. `register-screen` / `reserve-screen` / `schedule-preview` 记录试播屏与场前预览
+   的日历冲突。示例中 `SCREEN-AUX-01` 被试播占用，`PREVIEW-A17-1900` 自动改到
+   空闲的 `SCREEN-PUB-02`，并用 `check-preview` 复查；
+3. `grant-tuning` 给经办人 `OP-CHEN` 颁发有有效期和范围的调机许可；
+4. 两条同文正文分别以 `old-viewer --seat old-3 --font-size 18 --width 48` 和
+   `--font-size 32 --width 20` 真实显示；屏幕稿保留完整原文留证，读回 JSON 由
+   `old-3` 签名；
+5. 同场 `old-1` 对同一消息真实显示、签回单并由 `confirm-same-text` /
+   `verify-proof` 出具原程序证明；
+6. `ops-desk add-trial-case` 归档源稿哈希、替机屏幕/读回、旧席证明和试播岗观察，
+   `evaluate-trial` 检查两种字号、句尾、全句读回、旧席证明和签名；
+7. 只有 `TRIAL_PASS` 且经办人许可/窗口有效，`decide --decision enable` 才登记
+   `ARR-...`；随后仍按原规则 `suspend-session` → `issue-consent new-1,old-3` →
+   `negotiate`，并发送/查看/确认首场真实全句，最后 `activate-arrangement` 绑定新
+   `SES-...` 和证明；
+8. `ops-desk arrangement-report --arrangement-id ...` 生成给已受理场次的安排记录，
+   也可用 `arrangement-show --course-id ...` 查询。
+
+关键失败闸门均有测试：
+
+- 把替机读回改成短段后，`evaluate-trial` 会报
+  `contract-tail-in-readback` / `readback-covers-full-sentence`，
+  `decide enable` 以 `TRIAL_EVIDENCE_INSUFFICIENT` 拒绝；运营台只能登记
+  `defer ... retain-old` 或带真实新时间的 `postpone`。
+- 替机再次完整显示、技术证据通过后，若值班档 `revoke-tuning` 撤掉经办许可，
+  `old-3.cap.json` 仍可通过签名/场次验证，但 `decide enable` 以
+  `OPERATOR_NOT_AUTHORIZED` 拒绝，设备证有效不等于开放接管。
+- 若唯一可预览屏被试播预约占用且没有候选屏，`schedule-preview` 写 `blocked` 并以
+  `PREVIEW_SCREEN_BLOCKED` 拒绝；不能把计划画面或预约状态当成实际开屏回单。
+
+另一种可选安排是预告短停期间收旧席后借用 `MAIN-A-<scene>-OLD-POSITION` 校看替机
+（`start-trial --arrangement short-stop-at-old-position`），不预占旁屏；短停窗口
+结束前没有替机已播全句的签名回单时，必须留用 `old-1` 或给出真实顺延。本仓库的
+端到端演练选择旁屏方案，以同时展示试播屏与场前预览的资源冲突和查询记录。
 
 ## 必须重建会话的情况
 
@@ -209,6 +270,14 @@ trusted/keyring.json      可信公钥副本
 access/sessions/          本期会话约定
 access/proofs/            同文证明或转台交接证明
 access/conversion-certs/  只能由转台签名的逐段转换证明
+takeover/courses/         运营登记的已售课堂时段与备用承诺
+takeover/permissions/     经办人调机许可和撤销记录
+takeover/resources/       屏位资源登记
+takeover/reservations/    试播屏预约
+takeover/previews/        场前预览分配与冲突记录
+takeover/trials/          试播档案、逐 case 证据、观察和设备读回
+takeover/verdicts/        兼容试播岗结论
+takeover/arrangements/    运营启用/延后/顺延安排及激活时间线
 private/turntable/        受托方言读音表和转台私钥模拟位置
 ```
 
@@ -219,7 +288,9 @@ python3 -m unittest discover -s tests -v
 ```
 
 测试覆盖：登录不足为凭、同文确认、导播改词、版本停留导致 `VERSION_SKEW`、
-能力声明换场次、旧席中途替换、转台逐段转换和证明验证。
+能力声明换场次、旧席中途替换、转台逐段转换和证明验证；`tests/test_takeover.py`
+另覆盖两种字号/窄屏句尾、短读回阻断切换、撤权后设备证仍有效但不开放、
+无备用预览屏冲突，以及启用安排的查询和激活绑定。
 
 ## 信任模型说明
 

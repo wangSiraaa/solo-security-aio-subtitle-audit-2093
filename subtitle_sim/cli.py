@@ -66,6 +66,12 @@ def build_parser() -> argparse.ArgumentParser:
     note.add_argument("--note-file")
     p.add_argument("--kind", choices=["ordinary-subtitle", "director-revision"], default=None)
     p.add_argument("--author", default=engine.DIRECTOR)
+    p.add_argument(
+        "--trial-seat",
+        action="append",
+        default=[],
+        help="兼容试播旁路席（可重复或逗号分隔）；同一公开正文额外送达，但不加入生产会话名册",
+    )
     p.set_defaults(func=cmd_send)
 
     for cmd, seat_kind, default_seat in (
@@ -80,6 +86,9 @@ def build_parser() -> argparse.ArgumentParser:
         lp.set_defaults(func=cmd_viewer_list)
         vp = viewer_sub.add_parser("view", parents=[root_parent])
         vp.add_argument("message")
+        vp.add_argument("--font-size", type=int, help="本次显示字号 px（试播替机两种字号）")
+        vp.add_argument("--width", type=int, help="模拟窄屏显示宽度（显示列，CJK 按两列计）")
+        vp.add_argument("--screen-id", help="实际占用/读回的屏位标识")
         vp.set_defaults(func=cmd_viewer_view)
         rp = viewer_sub.add_parser("receipt", parents=[root_parent])
         rp.add_argument("message")
@@ -121,6 +130,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("status", parents=[root_parent])
     p.set_defaults(func=cmd_status)
 
+    p = sub.add_parser("show-capability", parents=[root_parent], help="验证并显示某席可信能力声明")
+    p.add_argument("--seat", required=True)
+    p.set_defaults(func=cmd_show_capability)
+
+    p = sub.add_parser("show-session", parents=[root_parent], help="验证并显示当前或指定会话约定")
+    p.add_argument("--session-id")
+    p.set_defaults(func=cmd_show_session)
+
     p = sub.add_parser("accessctl", parents=[root_parent], help="供 simulcast-access 包装脚本使用")
     ac_sub = p.add_subparsers(dest="access_action", required=True)
     for name, func in (
@@ -132,6 +149,8 @@ def build_parser() -> argparse.ArgumentParser:
         ("confirm-relay", cmd_confirm_relay),
         ("verify-proof", cmd_verify_proof),
         ("status", cmd_status),
+        ("show-capability", cmd_show_capability),
+        ("show-session", cmd_show_session),
         ("suspend-session", cmd_suspend),
         ("issue-consent", cmd_issue_consent),
         ("set-scene", cmd_set_scene),
@@ -172,9 +191,14 @@ def _copy_leaf_args(name: str, parser: argparse.ArgumentParser) -> None:
         n.add_argument("--note-file")
         parser.add_argument("--kind", choices=["ordinary-subtitle", "director-revision"], default=None)
         parser.add_argument("--author", default=engine.DIRECTOR)
+        parser.add_argument("--trial-seat", action="append", default=[])
     elif name in ("confirm-same-text", "confirm-relay"):
         parser.add_argument("--sequence", required=True)
         parser.add_argument("--version", type=int, required=True)
+    elif name == "show-capability":
+        parser.add_argument("--seat", required=True)
+    elif name == "show-session":
+        parser.add_argument("--session-id")
     elif name == "verify-proof":
         parser.add_argument("proof")
         parser.add_argument("--keyring", help="第三方持有的可信公钥 JSON")
@@ -269,6 +293,9 @@ def cmd_send(args: argparse.Namespace) -> int:
     store = store_from_args(args)
     body = _read_text_arg_or_file(args.text, args.body_file)
     note = _read_text_arg_or_file(args.note, args.note_file) if hasattr(args, "note") else None
+    trial_seats: List[str] = []
+    for raw in getattr(args, "trial_seat", []) or []:
+        trial_seats.extend(part.strip() for part in raw.split(",") if part.strip())
     meta = engine.send_message(
         store,
         sequence=args.sequence,
@@ -278,6 +305,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         kind=args.kind,
         author=args.author,
         body_source=args.body_file,
+        trial_seats=trial_seats,
     )
     print(f"导播稿件已送入联播接入程序: {meta['message_id']} ({meta['kind']})")
     print(f"  body_sha256: {meta['body_sha256']}")
@@ -300,9 +328,15 @@ def cmd_viewer_list(args: argparse.Namespace) -> int:
 
 def cmd_viewer_view(args: argparse.Namespace) -> int:
     viewer = make_viewer(args)
-    result = viewer.view(args.message)
+    result = viewer.view(
+        args.message,
+        font_size=getattr(args, "font_size", None),
+        display_width=getattr(args, "width", None),
+        screen_id=getattr(args, "screen_id", None),
+    )
     print(result["screen"])
     print(f"[回单已签名保存] {result['receipt_path']}")
+    print(f"[屏幕读回已签名保存] {result['readback_path']}")
     return 0
 
 
@@ -421,12 +455,35 @@ def cmd_status(args: argparse.Namespace) -> int:
         if pointer.get("convention_valid"):
             session = store.load_session(pointer["active_session_id"])
             print(f"profile: {session['profile']} — {session['profile_label']}")
-    for seat in ("new-1", "old-1", "old-2"):
+    for seat in ("new-1", "old-1", "old-2", "old-3"):
         state_path = store.seat_state(seat) / "viewed.json"
         if state_path.exists():
             state = store.read_json(state_path)
             print(f"\n[{seat}] latest viewed:")
             print(json.dumps(state.get("latest_by_sequence", {}), ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_show_capability(args: argparse.Namespace) -> int:
+    store = store_from_args(args)
+    cap = store.load_capability(args.seat)
+    _print_json(cap)
+    print(
+        f"CAPABILITY_VALID seat={args.seat} scene={cap.get('scene_id')} "
+        f"kind={cap.get('kind')} hash={engine.doc_hash(cap)}"
+    )
+    return 0
+
+
+def cmd_show_session(args: argparse.Namespace) -> int:
+    store = store_from_args(args)
+    session_id = getattr(args, "session_id", None)
+    if session_id:
+        session = store.load_session(session_id)
+    else:
+        session = store.active_session(require_current_caps=False)
+    _print_json(session)
+    print(f"SESSION_VALID {session['session_id']} roster=" + ",".join(m["seat_id"] for m in session["roster"]))
     return 0
 
 

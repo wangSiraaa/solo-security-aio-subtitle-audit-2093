@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -9,13 +10,21 @@ from .common import SimError, Store, now_iso, parse_message, sha256_hex, sign_do
 
 
 class Viewer:
-    def __init__(self, store: Store, seat_id: str):
+    def __init__(
+        self,
+        store: Store,
+        seat_id: str,
+        font_size: Optional[int] = None,
+        display_width: Optional[int] = None,
+    ):
         self.store = store
         self.seat_id = seat_id
         self.capability = store.load_capability(seat_id)
         if self.capability["seat_id"] != seat_id:
             raise SimError("能力声明中的席号与 --seat 不一致")
         self.kind = self.capability["kind"]
+        self.font_size = font_size
+        self.display_width = display_width
 
     def list_messages(self) -> List[Path]:
         inbox = self.store.seat_inbox(self.seat_id)
@@ -37,19 +46,31 @@ class Viewer:
             raise SimError(f"{self.seat_id} 信箱中没有消息 {message}")
         raise SimError(f"消息标识 {message} 不唯一: {[p.name for p in matches]}")
 
-    def view(self, message: str) -> Dict[str, Any]:
+    def view(
+        self,
+        message: str,
+        font_size: Optional[int] = None,
+        display_width: Optional[int] = None,
+        screen_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         path = self._resolve_message_file(message)
         raw = path.read_text(encoding="utf-8")
         parsed = parse_message(raw)
         headers = parsed["headers"]
         body = parsed["body"]
         note = parsed.get("note")
+        effective_font = font_size if font_size is not None else self.font_size
+        effective_width = display_width if display_width is not None else self.display_width
 
         if self.kind == "old":
-            screen = self._render_old(headers, body, note, path.name)
+            screen = self._render_old(
+                headers, body, note, path.name, effective_font, effective_width, screen_id
+            )
             receipt_type = "old-received/v1"
         else:
-            screen = self._render_new(headers, body, note, path.name)
+            screen = self._render_new(
+                headers, body, note, path.name, effective_font, effective_width, screen_id
+            )
             receipt_type = "new-view-report/v1"
 
         screen_path = self.store.seat_screens(self.seat_id) / path.name.replace(".msg", ".screen.txt")
@@ -70,6 +91,9 @@ class Viewer:
             "screen_file": str(screen_path.relative_to(self.store.root)),
             "screen_sha256": sha256_hex(screen_text),
             "displayed_body_sha256": sha256_hex(body),
+            "display_screen_id": screen_id,
+            "render_font_size_px": effective_font,
+            "render_display_width_cols": effective_width,
             "viewed_at": now_iso(),
         }
 
@@ -101,6 +125,27 @@ class Viewer:
         receipt_path = self.store.seat_receipts(self.seat_id) / f"{receipt['message_id']}.receipt.json"
         self.store.write_json(receipt_path, signed)
 
+        # The readback is the terminal's signed report of what it actually
+        # rendered.  It is separate from the access-program source hash and
+        # from the human-readable screen artifact.
+        readback: Dict[str, Any] = {
+            "schema": "subtitle-sim/device-screen-readback/v1",
+            "readback_type": "terminal-render-readback",
+            "seat_id": self.seat_id,
+            "message_id": receipt["message_id"],
+            "screen_file": receipt["screen_file"],
+            "screen_sha256": receipt["screen_sha256"],
+            "display_screen_id": screen_id,
+            "font_size_px": effective_font,
+            "display_width_cols": effective_width,
+            "readback_text": body,
+            "readback_sha256": sha256_hex(body),
+            "read_at": now_iso(),
+        }
+        signed_readback = sign_doc(readback, self.store.key(self.seat_id)["secret_hex"])
+        readback_path = self.store.seat_readbacks(self.seat_id) / f"{receipt['message_id']}.readback.json"
+        self.store.write_json(readback_path, signed_readback)
+
         state_path = self.store.seat_state(self.seat_id) / "viewed.json"
         state = self.store.read_json(state_path) if state_path.exists() else {"schema": "subtitle-sim/view-state/v1", "seat_id": self.seat_id, "latest_by_sequence": {}}
         latest = state.setdefault("latest_by_sequence", {})
@@ -115,7 +160,13 @@ class Viewer:
             "previous": prev,
         }
         self.store.write_json(state_path, state)
-        return {"screen": screen_text, "screen_path": screen_path, "receipt": signed, "receipt_path": receipt_path}
+        return {
+            "screen": screen_text,
+            "screen_path": screen_path,
+            "receipt": signed,
+            "receipt_path": receipt_path,
+            "readback_path": readback_path,
+        }
 
     def _common_header(self, headers: Dict[str, str], title: str) -> List[str]:
         return [
@@ -127,10 +178,23 @@ class Viewer:
             "-" * 72,
         ]
 
-    def _render_new(self, headers: Dict[str, str], body: str, note: Optional[str], filename: str) -> str:
+    def _render_new(
+        self,
+        headers: Dict[str, str],
+        body: str,
+        note: Optional[str],
+        filename: str,
+        font_size: Optional[int] = None,
+        width: Optional[int] = None,
+        screen_id: Optional[str] = None,
+    ) -> str:
         lines = self._common_header(headers, f"新席收看器（可显示场记备注/回报版本） {filename}")
+        lines += _display_setting_lines(font_size, width, screen_id)
         lines += [
             "【观众可见稿 · 进入联播字幕归宿】",
+            *_wrap_display_body(body, width),
+            "-" * 72,
+            "【完整送稿正文留证（折行不得删改句尾）】",
             body,
             "-" * 72,
             "【当班场记备注 · 仅供当班人，不进观众可见稿】",
@@ -143,10 +207,25 @@ class Viewer:
         ]
         return "\n".join(lines)
 
-    def _render_old(self, headers: Dict[str, str], body: str, note: Optional[str], filename: str) -> str:
+    def _render_old(
+        self,
+        headers: Dict[str, str],
+        body: str,
+        note: Optional[str],
+        filename: str,
+        font_size: Optional[int] = None,
+        width: Optional[int] = None,
+        screen_id: Optional[str] = None,
+    ) -> str:
         lines = self._common_header(headers, f"旧席收看器（只解释正文与已收） {filename}")
+        lines += _display_setting_lines(font_size, width, screen_id)
         lines += [
             "【正文 / 旧席可显示稿】",
+            DISPLAY_BODY_START,
+            *_wrap_display_body(body, width),
+            DISPLAY_BODY_END,
+            "-" * 72,
+            "【完整送稿正文留证（窄屏折行也必须保留合约句尾）】",
             body,
             "-" * 72,
         ]
@@ -167,6 +246,56 @@ class Viewer:
         if not path.exists():
             return {"seat_id": self.seat_id, "latest_by_sequence": {}}
         return self.store.read_json(path)
+
+
+DISPLAY_BODY_START = "<<<DISPLAY-BODY-START>>>"
+DISPLAY_BODY_END = "<<<DISPLAY-BODY-END>>>"
+
+
+def _display_width(ch: str) -> int:
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def wrap_display_text(text: str, width: Optional[int]) -> List[str]:
+    """Wrap for a simulated narrow terminal without dropping any characters."""
+    if not width or width <= 0:
+        return text.splitlines() or [text]
+    wrapped: List[str] = []
+    for paragraph in text.split("\n"):
+        current = ""
+        current_width = 0
+        for ch in paragraph:
+            ch_width = _display_width(ch)
+            if current and current_width + ch_width > width:
+                wrapped.append(current)
+                current = ch
+                current_width = ch_width
+            else:
+                current += ch
+                current_width += ch_width
+        wrapped.append(current)
+    return wrapped
+
+
+def _wrap_display_body(body: str, width: Optional[int]) -> List[str]:
+    return wrap_display_text(body, width)
+
+
+def _display_setting_lines(
+    font_size: Optional[int], width: Optional[int], screen_id: Optional[str]
+) -> List[str]:
+    if font_size is None and width is None and screen_id is None:
+        return []
+    return [
+        "显示设置: "
+        f"字号={font_size if font_size is not None else '终端默认'}px / "
+        f"宽度={width if width is not None else '自适应'}列 / "
+        f"屏位={screen_id or '本机显示位'}"
+    ]
+
+
+def normalize_readback_text(text: str) -> str:
+    return "".join(text.split())
 
 
 def _maybe_int(value: Any) -> Optional[int]:
