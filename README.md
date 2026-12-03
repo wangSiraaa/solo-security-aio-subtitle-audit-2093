@@ -195,6 +195,77 @@ $R/audit/audit.jsonl
 转台模式不谎称两席显示同文：新席看原稿和值班备注，旧席看转台生成的旧式播稿；
 两者关系由转台签名的转换证明绑定。
 
+## 档案馆外借席（回放件借阅）
+
+`archive` 子命令模拟档案馆外借席：来源岗核每段版本/历史核验范围/当前可重发范围，
+外借席凭实际订户授权与当前借用章，按原档案号签出可读、可收回的本地借件。
+这里选择的服务是**封存只读回看包**：发件时封存一份当下已验的只读包，借阅员
+离线也能照看，馆内在借用期内把被借出的公开版本维持在取回表里，后续改词不能
+替换已给出的包。
+
+关键规则（与旧席损坏后重建会话的场景对应）：
+
+- 旧场同文证明仍可独立历史核验（`verify-proof` 照常通过，来源清单里
+  `historical_verification_allowed=true`）。
+- 但**旧场同意不能给新订户借阅**。新订户的新借必须绑定**当前重建会话**的同意
+  （`consent_id`/`consent_hash`/`session_id`/`generation`），且只限当前会话
+  真正重确认过的段。来源清单里对应 `current_reissue_allowed=false`。
+- 不满足时借阅**挂起**（`archive/suspensions/`），**不签出回放包**；例如：
+  订户没有当前借用章（`BORROWER_STAMP_STALE`，只换持章人、不动来源/同意）、
+  该段未在当前会话重确认（`SEGMENT_NOT_CONSENTED_IN_CURRENT_SESSION`）、
+  授权同意不是当前同意（`AUTHORIZATION_USES_STALE_CONSENT`）。
+- 回放件只含观众可见公用正文；值班备注（`@duty`）永不进包，也不可从包或
+  回执还原（包内 `duty_note_included=false`、`private_note_recoverable=false`）。
+- 借用期内可离线照看：馆端不可达而订户授权无独立副本时，必须**诚实欠阅**
+  （用 `--local-only` 打开已验封存件，或 `--endpoint-down` 时如实拒绝），不能打开旧私注。
+- 到期后不能继续打开，须收回；`recall-due` 批量收回到期件。
+
+```bash
+A=bin/simulcast-access; ROOT=runtime/archive; C1=$ROOT/trusted/consents/CONS-A-17-DIRECT-OLD1.consent.json
+# 第一代：两席确认后登记来源清单并当期封存
+$A archive manifest --root $ROOT --proof $ROOT/access/proofs/MSG-SUB-001-v1.same-text.proof.json \
+  --sequence SUB-001 --version 1 --archive-no ARC-A
+$A archive seal --root $ROOT --proof $ROOT/access/proofs/MSG-SUB-001-v1.same-text.proof.json \
+  --archive-no ARC-A --sequence SUB-001 --version 1 --kind current
+
+# 借用章（含有效期）与绑定单一同意版本/会话的授权
+$A archive issue-stamp --root $ROOT --subscriber 订户-甲 \
+  --valid-from 2031-01-01 --valid-until 2031-12-31 --stamp-id STAMP-甲
+$A archive authorize --root $ROOT --subscriber 订户-甲 --stamp STAMP-甲 \
+  --consent $C1 --session SES-A-17-001 --segment SUB-001:1 \
+  --valid-from 2031-01-01 --valid-until 2031-12-31 --authorization-id AUTH-甲
+
+# 签出 / 打开（可离线）/ 收回
+$A archive request-loan --root $ROOT --archive-no ARC-A --authorization AUTH-甲 \
+  --subscriber 订户-甲 --at 2031-04-01 --due 2031-08-31
+$A archive open --root $ROOT --archive-no ARC-A --subscriber 订户-甲 --at 2031-06-01 --local-only
+$A archive recall       --root $ROOT --archive-no ARC-A --at 2031-08-31
+$A archive recall-due   --root $ROOT --at 2031-09-01
+
+# 两单同内容但不同版授权：比较绑定字段
+$A archive compare --root $ROOT --a ARC-A --b ARC-B
+```
+
+`demo_archive.sh` 跑完整个场景：第一代借出在租（旧场同意，保留）、旧席损坏后
+重建第二代、旧证明仍可历史核验、新学员加借被挂起、第二段按当前同意签出、
+课中断馆端双方离线照看、到期收回。**两份同内容封段**凭各自
+`package_digest`/`consent_id`/`session_id`/`authorization_id`/`stamp_id`
+证明两单拿到的不是同一版授权——因为"拿了哪一版同意"由这些签名字段直接绑定，
+而不是由相同的正文摘要推断。
+
+新增目录（都在 `archive/` 下）：
+
+```text
+archive/manifests/         来源岗清单（仅公用字段）
+archive/packages/          封存只读回放件（不可变；不含备注）
+archive/stamps/            借用章
+archive/authorizations/    绑定单一同意版本+会话的授权
+archive/loans/             本地借件
+archive/suspensions/       挂起记录（package_signed_out=false）
+archive/retrieval-register.json  取回表（借用期保持公开版本可识别）
+archive/opens.jsonl        谁在哪天打开了哪份正文
+```
+
 ## 文件归宿
 
 ```text

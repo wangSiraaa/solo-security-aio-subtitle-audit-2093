@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import engine
+from . import archive, engine
 from .common import DIRECT_PROFILE, RELAY_PROFILE, SimError, Store
 from .viewer import Viewer
 
@@ -102,6 +102,84 @@ def build_parser() -> argparse.ArgumentParser:
     cp = tt_sub.add_parser("show-cert", parents=[root_parent])
     cp.add_argument("cert")
     cp.set_defaults(func=cmd_turntable_show_cert)
+
+    p = sub.add_parser("archive", parents=[root_parent], help="档案馆外借席：封存回放件、借章、授权、借出/收回/打开")
+    arc_sub = p.add_subparsers(dest="archive_action", required=True)
+
+    mp = arc_sub.add_parser("manifest", parents=[root_parent], help="来源岗：登记某段版本、历史核验范围与当前可重发范围")
+    mp.add_argument("--proof", required=True, help="同文/交接证明路径")
+    mp.add_argument("--sequence", required=True)
+    mp.add_argument("--version", type=int, required=True)
+    mp.add_argument("--archive-no")
+    mp.set_defaults(func=cmd_archive_manifest)
+
+    sp = arc_sub.add_parser("seal", parents=[root_parent], help="封存一份当下已验的只读回看包（封存后不可替换）")
+    sp.add_argument("--proof", required=True)
+    sp.add_argument("--archive-no", required=True)
+    sp.add_argument("--sequence", required=True)
+    sp.add_argument("--version", type=int, required=True)
+    sp.add_argument("--kind", choices=["auto", "current", "historical"], default="auto")
+    sp.set_defaults(func=cmd_archive_seal)
+
+    vp = arc_sub.add_parser("verify-package", parents=[root_parent])
+    vp.add_argument("package")
+    vp.add_argument("--keyring")
+    vp.set_defaults(func=cmd_archive_verify_package)
+
+    tp = arc_sub.add_parser("issue-stamp", parents=[root_parent], help="给订户签发当前借用章（含有效期）")
+    tp.add_argument("--subscriber", required=True)
+    tp.add_argument("--valid-from", required=True)
+    tp.add_argument("--valid-until", required=True)
+    tp.add_argument("--stamp-id")
+    tp.set_defaults(func=cmd_archive_issue_stamp)
+
+    ap = arc_sub.add_parser("authorize", parents=[root_parent], help="绑定一个同意版本+会话的借阅授权")
+    ap.add_argument("--subscriber", required=True)
+    ap.add_argument("--stamp", required=True)
+    ap.add_argument("--consent", required=True)
+    ap.add_argument("--session", required=True, help="会话 id，例如 SES-A-17-001")
+    ap.add_argument("--segment", action="append", required=True, help="可重复：SEQUENCE:VERSION")
+    ap.add_argument("--valid-from", required=True)
+    ap.add_argument("--valid-until", required=True)
+    ap.add_argument("--authorization-id")
+    ap.set_defaults(func=cmd_archive_authorize)
+
+    lp = arc_sub.add_parser("request-loan", parents=[root_parent], help="按授权签出本地借件；不满足则挂起且不签出")
+    lp.add_argument("--archive-no", required=True)
+    lp.add_argument("--authorization", required=True)
+    lp.add_argument("--subscriber", required=True)
+    lp.add_argument("--at", help="借阅日 ISO 日期；缺省今天")
+    lp.add_argument("--due")
+    lp.set_defaults(func=cmd_archive_request_loan)
+
+    op = arc_sub.add_parser("open", parents=[root_parent], help="打开借件正文（可离线照看）")
+    op.add_argument("--archive-no", required=True)
+    op.add_argument("--subscriber", required=True)
+    op.add_argument("--at", help="打开日 ISO 日期；缺省今天")
+    op.add_argument("--local-only", action="store_true", help="馆端不可达时以已验封存件离线打开")
+    op.add_argument("--endpoint-down", action="store_true", help="模拟馆端短时联系不上")
+    op.set_defaults(func=cmd_archive_open)
+
+    rp = arc_sub.add_parser("recall", parents=[root_parent], help="收回借件")
+    rp.add_argument("--archive-no", required=True)
+    rp.add_argument("--at")
+    rp.set_defaults(func=cmd_archive_recall)
+
+    dp = arc_sub.add_parser("recall-due", parents=[root_parent], help="收回所有到期借件")
+    dp.add_argument("--at")
+    dp.set_defaults(func=cmd_archive_recall_due)
+
+    cp = arc_sub.add_parser("compare", parents=[root_parent], help="证明两单拿的不是同一版授权")
+    cp.add_argument("--a", required=True)
+    cp.add_argument("--b", required=True)
+    cp.set_defaults(func=cmd_archive_compare)
+
+    wop = arc_sub.add_parser("who-opened", parents=[root_parent], help="查某日谁确实打开了哪份正文")
+    wop.add_argument("--at")
+    wop.set_defaults(func=cmd_archive_who_opened)
+
+    stp = arc_sub.add_parser("status", parents=[root_parent])
+    stp.set_defaults(func=cmd_archive_status)
 
     p = sub.add_parser("confirm-same-text", parents=[root_parent])
     p.add_argument("--sequence", required=True)
@@ -411,6 +489,178 @@ def cmd_verify_proof(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_segments(values: List[str]) -> List[Dict[str, Any]]:
+    out = []
+    for item in values:
+        try:
+            seq, ver = item.rsplit(":", 1)
+            out.append({"sequence": seq, "version": int(ver)})
+        except ValueError as exc:
+            raise SimError(f"段参数格式应为 SEQUENCE:VERSION，收到 {item!r}") from exc
+    return out
+
+
+def cmd_archive_manifest(args: argparse.Namespace) -> int:
+    store = store_from_args(args)
+    doc = archive.build_manifest(
+        store, args.proof, args.sequence, args.version, archive_no=args.archive_no
+    )
+    seg = doc["segments"][0]
+    print(f"来源岗清单已保存: {doc['_path']}（仅公用字段）")
+    print(f"  段: {seg['sequence']} v{seg['version']}  body={seg['body_sha256']}")
+    print(f"  历史核验允许: {seg['historical_verification_allowed']}")
+    print(f"  当前可重发允许: {seg['current_reissue_allowed']}  (当前会话 {seg['current_session_id']})")
+    if seg.get("reissue_reason"):
+        print(f"  原因: {seg['reissue_reason']}")
+    return 0
+
+
+def cmd_archive_seal(args: argparse.Namespace) -> int:
+    store = store_from_args(args)
+    pkg = archive.seal_package(
+        store, args.proof, args.archive_no, args.sequence, args.version, issue_kind=args.kind
+    )
+    print(f"回放件已封存: {pkg['_path']}")
+    print(f"  archive_no={pkg['archive_no']} issue_kind={pkg['issue_kind']}")
+    print(f"  package_digest={pkg['package_digest']}")
+    print(f"  body_sha256={pkg['body_sha256']}  session={pkg['session_id']}  consent={pkg['consent_id']}")
+    print("  仅含观众可见正文；未包含值班备注/旧私注")
+    return 0
+
+
+def cmd_archive_verify_package(args: argparse.Namespace) -> int:
+    keyring = None
+    if getattr(args, "keyring", None):
+        keyring = json.loads(Path(args.keyring).read_text(encoding="utf-8"))
+    result = archive.verify_package(store_from_args(args), args.package, keyring)
+    for check in result["checks"]:
+        print(f"PASS {check['name']} {check.get('detail', '')}")
+    print("PACKAGE_VALID")
+    print(result["conclusion"])
+    return 0
+
+
+def cmd_archive_issue_stamp(args: argparse.Namespace) -> int:
+    store = store_from_args(args)
+    doc = archive.issue_stamp(
+        store, args.subscriber, args.valid_from, args.valid_until, stamp_id=args.stamp_id
+    )
+    print(f"借用章已签发: {doc['_path']}")
+    print(f"  stamp_id={doc['stamp_id']} subscriber={doc['subscriber']} 有效期 {doc['valid_from']}~{doc['valid_until']}")
+    return 0
+
+
+def cmd_archive_authorize(args: argparse.Namespace) -> int:
+    store = store_from_args(args)
+    doc = archive.issue_authorization(
+        store,
+        subscriber=args.subscriber,
+        stamp_id=args.stamp,
+        consent_path=args.consent,
+        session_id=args.session,
+        segments=_parse_segments(args.segment),
+        valid_from=args.valid_from,
+        valid_until=args.valid_until,
+        authorization_id=args.authorization_id,
+    )
+    print(f"借阅授权已签发: {doc['_path']}")
+    print(f"  authorization_id={doc['authorization_id']}")
+    print(f"  consent_id={doc['consent_id']}  hash={doc['consent_hash']}")
+    print(f"  session_id={doc['session_id']}  generation={doc['generation']}")
+    return 0
+
+
+def cmd_archive_request_loan(args: argparse.Namespace) -> int:
+    store = store_from_args(args)
+    result = archive.request_loan(
+        store,
+        args.archive_no,
+        args.authorization,
+        args.subscriber,
+        at=args.at,
+        due=args.due,
+    )
+    if result["status"] == "issued":
+        loan = result["loan"]
+        print(f"借件已签出: {loan['_path']}")
+        print(f"  loan_id={loan['loan_id']} subscriber={loan['subscriber']} 到期={loan['due_at']}")
+        print(f"  公开版本 {loan['public_version']['sequence']} v{loan['public_version']['version']}")
+        print(f"  授权版本 consent={loan['consent_id']} session={loan['session_id']} auth={loan['authorization_id']}")
+    else:
+        sus = result["suspension"]
+        print(f"借阅已挂起，未签出回放包: {sus['_path']}")
+        print(f"  reason={sus['reason_code']}")
+        print(f"  {sus['detail']}")
+        print(f"  补救: {sus['remediation']}")
+        return 2
+    return 0
+
+
+def cmd_archive_open(args: argparse.Namespace) -> int:
+    store = store_from_args(args)
+    result = archive.open_loan(
+        store,
+        args.archive_no,
+        args.subscriber,
+        at=args.at,
+        local_only=args.local_only,
+        endpoint_available=not (args.local_only or args.endpoint_down),
+    )
+    print("=" * 72)
+    print(f"[借阅正文] archive={result['archive_no']} subscriber={args.subscriber} local_only={result['local_only']}")
+    print(f"session={result['session_id']} consent={result['consent_id']}")
+    print("-" * 72)
+    print(result["body"])
+    print("-" * 72)
+    print(f"正文 SHA256: {result['body_sha256']}")
+    print("=" * 72)
+    return 0
+
+
+def cmd_archive_recall(args: argparse.Namespace) -> int:
+    store = store_from_args(args)
+    loan = archive.recall_loan(store, args.archive_no, at=args.at)
+    print(f"借件已收回: archive={loan['archive_no']} status={loan['status']} at={loan['recalled_at']}")
+    return 0
+
+
+def cmd_archive_recall_due(args: argparse.Namespace) -> int:
+    store = store_from_args(args)
+    result = archive.recall_due(store, at=args.at)
+    print(f"到期收回日: {result['at']}；收回 {len(result['recalled'])} 件")
+    for loan in result["recalled"]:
+        print(f"  {loan['archive_no']} ({loan['loan_id']})")
+    return 0
+
+
+def cmd_archive_compare(args: argparse.Namespace) -> int:
+    store = store_from_args(args)
+    result = archive.compare_orders(store, args.a, args.b)
+    _print_json(result)
+    return 0
+
+
+def cmd_archive_who_opened(args: argparse.Namespace) -> int:
+    store = store_from_args(args)
+    events = archive.who_opened(store, at=args.at)
+    if not events:
+        print("该日没有打开记录")
+        return 0
+    for e in events:
+        print(
+            f"{e['opened_at']}  {e['subscriber']}  打开 {e['archive_no']} "
+            f"v{e.get('version', '?')} body={e['body_sha256'][:16]}… "
+            f"session={e['session_id']} consent={e['consent_id']} local_only={e['local_only']}"
+        )
+    return 0
+
+
+def cmd_archive_status(args: argparse.Namespace) -> int:
+    store = store_from_args(args)
+    _print_json(archive.status(store))
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     store = store_from_args(args)
     pointer = store.active_pointer()
@@ -449,8 +699,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 def access_main() -> int:
-    # simulcast-access wrapper: prepend accessctl.
-    return main(["accessctl"] + sys.argv[1:])
+    # simulcast-access wrapper: prepend accessctl for the classic access verbs.
+    # The archive lending desk lives on the top-level parser, so route it directly.
+    argv = sys.argv[1:]
+    if argv and argv[0] == "archive":
+        return main(argv)
+    return main(["accessctl"] + argv)
 
 
 def new_viewer_main() -> int:
